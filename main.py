@@ -621,7 +621,7 @@ def make_past_formats(rows):
 
     formats = []
 
-    for row_index, row in enumerate(rows, start=2):
+    for row_index, row in enumerate(rows, start=3):
 
         for past_index in range(4):
 
@@ -783,7 +783,7 @@ def make_frame_formats(rows):
 
     formats = []
 
-    for row_index, row in enumerate(rows, start=2):
+    for row_index, row in enumerate(rows, start=3):
 
         frame = str(row[0]).strip()
 
@@ -828,11 +828,11 @@ def set_compact_layout(worksheet, last_row):
 
     for _ in range(4):
         column_widths.extend([
-            85,  # レース名
-            45,  # 場所
-            45,  # 距離
-            40,  # 着順
-            55   # 上がり3F
+            110,  # レース名
+            50,   # 場所
+            50,   # 距離
+            45,   # 着順
+            60    # 上がり3F
         ])
 
     requests_body = []
@@ -855,7 +855,7 @@ def set_compact_layout(worksheet, last_row):
             }
         })
 
-    # ヘッダー行の高さ
+    # レース情報行の高さ
     requests_body.append({
         "updateDimensionProperties": {
             "range": {
@@ -871,22 +871,37 @@ def set_compact_layout(worksheet, last_row):
         }
     })
 
-    # 先に列幅とヘッダー行の高さを設定
+    # 列見出し行の高さを十分に確保（2行表示の見出しも切れにくくする）
+    requests_body.append({
+        "updateDimensionProperties": {
+            "range": {
+                "sheetId": worksheet.id,
+                "dimension": "ROWS",
+                "startIndex": 1,
+                "endIndex": 2
+            },
+            "properties": {
+                "pixelSize": 85
+            },
+            "fields": "pixelSize"
+        }
+    })
+
     run_with_retry(
         worksheet.spreadsheet.batch_update,
         {"requests": requests_body}
     )
 
-    # データ部分の文字を折り返して表示
     last_col_letter = rowcol_to_a1(
         1,
         len(column_widths)
     ).replace("1", "")
 
-    if last_row >= 2:
+    # データ部分の文字を折り返して表示
+    if last_row >= 3:
         run_with_retry(
             worksheet.format,
-            f"A2:{last_col_letter}{last_row}",
+            f"A3:{last_col_letter}{last_row}",
             {
                 "wrapStrategy": "WRAP",
                 "verticalAlignment": "MIDDLE",
@@ -894,7 +909,7 @@ def set_compact_layout(worksheet, last_row):
             }
         )
 
-        # 折り返し設定後にデータ行の高さを自動調整
+        # データ行の高さを自動調整
         run_with_retry(
             worksheet.spreadsheet.batch_update,
             {
@@ -903,7 +918,7 @@ def set_compact_layout(worksheet, last_row):
                         "dimensions": {
                             "sheetId": worksheet.id,
                             "dimension": "ROWS",
-                            "startIndex": 1,
+                            "startIndex": 2,
                             "endIndex": last_row
                         }
                     }
@@ -1008,38 +1023,88 @@ for index, race in enumerate(race_list, start=1):
             cols=len(headers) + 5
         )
 
-        # 出馬表データを書き込み
+        # 1行目に開催日・競馬場・レース番号・レース名を表示
+        display_date = datetime.strptime(
+            race_date,
+            "%Y%m%d"
+        ).strftime("%Y年%m月%d日")
+
+        race_title = (
+            f"{display_date}｜{course} {race_no}R｜{race_name}"
+        )
+
+        last_col_letter = rowcol_to_a1(
+            1,
+            len(headers)
+        ).replace("1", "")
+
+        run_with_retry(
+            worksheet.merge_cells,
+            f"A1:{last_col_letter}1"
+        )
+
         run_with_retry(
             worksheet.update,
-            values=[headers] + rows,
+            values=[[race_title]],
             range_name="A1"
         )
 
-        last_row = len(rows) + 1
+        run_with_retry(
+            worksheet.format,
+            f"A1:{last_col_letter}1",
+            {
+                "backgroundColor": {
+                    "red": 0.12,
+                    "green": 0.22,
+                    "blue": 0.38
+                },
+                "textFormat": {
+                    "bold": True,
+                    "fontSize": 14,
+                    "foregroundColor": {
+                        "red": 1,
+                        "green": 1,
+                        "blue": 1
+                    }
+                },
+                "horizontalAlignment": "CENTER",
+                "verticalAlignment": "MIDDLE",
+                "wrapStrategy": "WRAP"
+            }
+        )
+
+        # 2行目に列見出しを書き込む
+        run_with_retry(
+            worksheet.update,
+            values=[headers],
+            range_name="A2"
+        )
+
+        # 3行目以降に出馬表データを書き込む
+        run_with_retry(
+            worksheet.update,
+            values=rows,
+            range_name="A3"
+        )
+
+        last_row = len(rows) + 2
 
         # 印のプルダウン
-        if last_row >= 2:
+        if last_row >= 3:
 
             run_with_retry(
                 worksheet.add_validation,
-                f"C2:C{last_row}",
+                f"C3:C{last_row}",
                 ValidationConditionType.one_of_list,
                 MARKS,
                 strict=True,
                 showCustomUi=True
             )
 
-        # ヘッダー装飾
-        last_col_letter = (
-            rowcol_to_a1(
-                1,
-                len(headers)
-            ).replace("1", "")
-        )
-
+        # 列見出しの装飾
         run_with_retry(
             worksheet.format,
-            f"A1:{last_col_letter}1",
+            f"A2:{last_col_letter}2",
             {
                 "backgroundColor": {
                     "red": 0.20,
@@ -1060,10 +1125,10 @@ for index, race in enumerate(race_list, start=1):
             }
         )
 
-        # 先頭行を固定
+        # レース情報と列見出しの2行を固定
         run_with_retry(
             worksheet.freeze,
-            rows=1
+            rows=2
         )
 
         # 列幅・文字折り返し・行の高さを設定
