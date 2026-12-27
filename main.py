@@ -58,10 +58,7 @@ COURSE_CODES = {
 
 MARKS = ["◎", "〇", "△", "▲", "☆", "✓", "×"]
 
-# レース取得間隔
 REQUEST_INTERVAL = 8
-
-# APIエラー時の最大再試行回数
 MAX_RETRIES = 5
 
 
@@ -445,12 +442,14 @@ def get_race_data(race):
 
     for i in range(1, 5):
 
+        number = ["一", "二", "三", "四"][i - 1]
+
         headers.extend([
-            f"{i}走前_場所",
-            f"{i}走前_レース名",
-            f"{i}走前_距離",
-            f"{i}走前_着順",
-            f"{i}走前_上がり3F"
+            f"{number}走前\nレース名",
+            f"{number}走前\n場所",
+            f"{number}走前\n距離",
+            f"{number}走前\n着順",
+            f"{number}走前\n上がり3F"
         ])
 
     rows = []
@@ -542,8 +541,8 @@ def get_race_data(race):
                 past = past_records[i]
 
                 row.extend([
-                    past["場所"],
                     past["レース名"],
+                    past["場所"],
                     past["距離"],
                     past["着順"],
                     past["上がり3F"]
@@ -627,6 +626,7 @@ def make_past_formats(rows):
 
         for past_index in range(4):
 
+            # 着順列：15、20、25、30列目
             col_index = 15 + past_index * 5
 
             finish = str(
@@ -674,6 +674,80 @@ def make_past_formats(rows):
             })
 
     return formats
+
+
+# ==========================================
+# 列幅・行の高さをコンパクトに設定
+# ==========================================
+
+def set_compact_layout(worksheet):
+
+    # 基本情報の列幅
+    column_widths = [
+        35,   # A：枠番
+        40,   # B：馬番
+        40,   # C：印
+        120,  # D：馬名
+        75,   # E：騎手
+        45,   # F：斤量
+        55,   # G：馬体重
+        45,   # H：前走比
+        75,   # I：父
+        75,   # J：母
+        75    # K：母父
+    ]
+
+    # 過去4走の列幅
+    for _ in range(4):
+
+        column_widths.extend([
+            85,  # レース名
+            45,  # 場所
+            45,  # 距離
+            40,  # 着順
+            55   # 上がり3F
+        ])
+
+    requests_body = []
+
+    # 列幅を設定
+    for index, width in enumerate(column_widths):
+
+        requests_body.append({
+            "updateDimensionProperties": {
+                "range": {
+                    "sheetId": worksheet.id,
+                    "dimension": "COLUMNS",
+                    "startIndex": index,
+                    "endIndex": index + 1
+                },
+                "properties": {
+                    "pixelSize": width
+                },
+                "fields": "pixelSize"
+            }
+        })
+
+    # ヘッダー行の高さを設定
+    requests_body.append({
+        "updateDimensionProperties": {
+            "range": {
+                "sheetId": worksheet.id,
+                "dimension": "ROWS",
+                "startIndex": 0,
+                "endIndex": 1
+            },
+            "properties": {
+                "pixelSize": 42
+            },
+            "fields": "pixelSize"
+        }
+    })
+
+    run_with_retry(
+        worksheet.spreadsheet.batch_update,
+        {"requests": requests_body}
+    )
 
 
 # ==========================================
@@ -819,6 +893,7 @@ for index, race in enumerate(race_list, start=1):
                     }
                 },
                 "horizontalAlignment": "CENTER",
+                "verticalAlignment": "MIDDLE",
                 "wrapStrategy": "WRAP"
             }
         )
@@ -829,7 +904,10 @@ for index, race in enumerate(race_list, start=1):
             rows=1
         )
 
-        # 過去走の着順セル色付け（一括処理）
+        # 列幅・行の高さを調整
+        set_compact_layout(worksheet)
+
+        # 過去走の着順セル色付け
         formats = make_past_formats(rows)
 
         if formats:
