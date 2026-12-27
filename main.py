@@ -31,7 +31,6 @@ creds = Credentials.from_authorized_user_info(
 
 gc = gspread.authorize(creds)
 
-
 session = requests.Session()
 
 session.headers.update({
@@ -59,7 +58,48 @@ COURSE_CODES = {
 
 MARKS = ["◎", "〇", "△", "▲", "☆", "✓", "×"]
 
-REQUEST_INTERVAL = 1.5
+# レース取得間隔
+REQUEST_INTERVAL = 8
+
+# APIエラー時の最大再試行回数
+MAX_RETRIES = 5
+
+
+# ==========================================
+# Google Sheets API再試行処理
+# ==========================================
+
+def run_with_retry(func, *args, **kwargs):
+
+    for attempt in range(MAX_RETRIES):
+
+        try:
+            return func(*args, **kwargs)
+
+        except Exception as e:
+
+            error_text = str(e)
+
+            retryable = any(
+                code in error_text
+                for code in ["429", "500", "502", "503", "504"]
+            )
+
+            if not retryable:
+                raise
+
+            if attempt == MAX_RETRIES - 1:
+                raise
+
+            wait_seconds = 15 * (attempt + 1)
+
+            print(
+                f"Google Sheets APIエラー。"
+                f"{wait_seconds}秒待って再試行します。"
+            )
+            print(error_text)
+
+            time.sleep(wait_seconds)
 
 
 # ==========================================
@@ -131,6 +171,7 @@ if len(race_ids) > 36:
 race_list = []
 
 for rid in race_ids:
+
     course_code = rid[4:6]
     race_no = int(rid[10:12])
 
@@ -164,22 +205,29 @@ for race in race_list:
 # ==========================================
 
 def get_text(element):
+
     if element is None:
         return ""
+
     return element.get_text(" ", strip=True)
 
 
 def get_race_name(soup):
+
     for selector in [".RaceName", ".RaceName span"]:
+
         element = soup.select_one(selector)
+
         if element:
             name = get_text(element)
+
             if name:
                 return name
 
     title = get_text(soup.title)
 
     if title:
+
         name = title.split("|")[0].strip()
         name = name.replace("5走表示", "").strip()
         name = name.replace("出馬表", "").strip()
@@ -191,34 +239,43 @@ def get_race_name(soup):
 
 
 def get_weight(text):
+
     match = re.search(r"(\d{3})kg", text)
+
     weight = match.group(1) if match else ""
 
     change_match = re.search(r"kg\s*\(([^)]+)\)", text)
+
     change = change_match.group(1) if change_match else ""
 
     return weight, change
 
 
 def get_jockey(td):
+
     if td is None:
         return ""
 
     for a in td.find_all("a"):
+
         href = a.get("href", "")
 
         if "jockey" in href:
+
             name = get_text(a)
+
             if name:
                 return name
 
     text = get_text(td)
+
     match = re.search(r"([^\s]+)\s+\d{2}\.\d", text)
 
     return match.group(1) if match else ""
 
 
 def get_distance(text):
+
     match = re.search(
         r"(芝|ダート|ダ|障)\s*(\d{3,4})",
         text
@@ -249,6 +306,7 @@ def get_past_records(past_cells):
     items = []
 
     for cell in past_cells:
+
         data_items = cell.select(".Data_Item")
 
         if data_items:
@@ -261,9 +319,11 @@ def get_past_records(past_cells):
     seen = set()
 
     for item in items:
+
         item_text = get_text(item)
 
         if item_text not in seen:
+
             seen.add(item_text)
             unique_items.append(item)
 
@@ -282,6 +342,7 @@ def get_past_records(past_cells):
             )
 
             if spans:
+
                 date_place = get_text(spans[0])
 
                 date_place = re.sub(
@@ -383,6 +444,7 @@ def get_race_data(race):
     ]
 
     for i in range(1, 5):
+
         headers.extend([
             f"{i}走前_場所",
             f"{i}走前_レース名",
@@ -417,6 +479,7 @@ def get_race_data(race):
         )
 
         if horse_name_element is None:
+
             horse_name_element = horse_info.select_one(
                 ".Horse02"
             )
@@ -440,6 +503,7 @@ def get_race_data(race):
         jockey_td = tr.select_one("td.Jockey")
 
         jockey = get_jockey(jockey_td)
+
         jockey_text = get_text(jockey_td)
 
         burden_match = re.search(
@@ -486,6 +550,7 @@ def get_race_data(race):
                 ])
 
             else:
+
                 row.extend(["", "", "", "", ""])
 
         rows.append(row)
@@ -523,6 +588,7 @@ def make_unique_sheet_name(
     base_name = clean_sheet_name(base_name)
 
     if base_name not in used_names:
+
         used_names.add(base_name)
         return base_name
 
@@ -550,10 +616,74 @@ def make_unique_sheet_name(
 
 
 # ==========================================
+# 着順セルの色付け設定を作成
+# ==========================================
+
+def make_past_formats(rows):
+
+    formats = []
+
+    for row_index, row in enumerate(rows, start=2):
+
+        for past_index in range(4):
+
+            col_index = 15 + past_index * 5
+
+            finish = str(
+                row[col_index - 1]
+            ).strip()
+
+            if finish == "1":
+
+                color = {
+                    "red": 1.0,
+                    "green": 0.75,
+                    "blue": 0.75
+                }
+
+            elif finish == "2":
+
+                color = {
+                    "red": 0.70,
+                    "green": 0.85,
+                    "blue": 1.0
+                }
+
+            elif finish == "3":
+
+                color = {
+                    "red": 0.72,
+                    "green": 0.92,
+                    "blue": 0.72
+                }
+
+            else:
+                continue
+
+            cell = rowcol_to_a1(
+                row_index,
+                col_index
+            )
+
+            formats.append({
+                "range": cell,
+                "format": {
+                    "backgroundColor": color,
+                    "horizontalAlignment": "CENTER"
+                }
+            })
+
+    return formats
+
+
+# ==========================================
 # Googleスプレッドシート作成
 # ==========================================
 
-spreadsheet = gc.create(file_name)
+spreadsheet = run_with_retry(
+    gc.create,
+    file_name
+)
 
 print("スプレッドシート作成成功")
 print("ファイル名:", file_name)
@@ -561,7 +691,8 @@ print("URL:", spreadsheet.url)
 
 summary_ws = spreadsheet.sheet1
 
-summary_ws.update(
+run_with_retry(
+    summary_ws.update,
     values=[[
         "競馬場",
         "レース番号",
@@ -572,7 +703,8 @@ summary_ws.update(
     range_name="A1"
 )
 
-summary_ws.format(
+run_with_retry(
+    summary_ws.format,
     "A1:E1",
     {
         "backgroundColor": {
@@ -589,6 +721,11 @@ summary_ws.format(
             }
         }
     }
+)
+
+run_with_retry(
+    summary_ws.freeze,
+    rows=1
 )
 
 used_names = {"一覧"}
@@ -628,13 +765,16 @@ for index, race in enumerate(race_list, start=1):
             race_no
         )
 
-        worksheet = spreadsheet.add_worksheet(
+        worksheet = run_with_retry(
+            spreadsheet.add_worksheet,
             title=sheet_name,
             rows=max(100, len(rows) + 10),
             cols=len(headers) + 5
         )
 
-        worksheet.update(
+        # 出馬表データを書き込み
+        run_with_retry(
+            worksheet.update,
             values=[headers] + rows,
             range_name="A1"
         )
@@ -644,7 +784,8 @@ for index, race in enumerate(race_list, start=1):
         # 印のプルダウン
         if last_row >= 2:
 
-            worksheet.add_validation(
+            run_with_retry(
+                worksheet.add_validation,
                 f"C2:C{last_row}",
                 ValidationConditionType.one_of_list,
                 MARKS,
@@ -660,7 +801,8 @@ for index, race in enumerate(race_list, start=1):
             ).replace("1", "")
         )
 
-        worksheet.format(
+        run_with_retry(
+            worksheet.format,
             f"A1:{last_col_letter}1",
             {
                 "backgroundColor": {
@@ -681,55 +823,21 @@ for index, race in enumerate(race_list, start=1):
             }
         )
 
-        worksheet.freeze(rows=1)
+        # 先頭行を固定
+        run_with_retry(
+            worksheet.freeze,
+            rows=1
+        )
 
-        # 過去走の着順セル色付け
-        for row_index, row in enumerate(rows, start=2):
+        # 過去走の着順セル色付け（一括処理）
+        formats = make_past_formats(rows)
 
-            for past_index in range(4):
+        if formats:
 
-                col_index = 15 + past_index * 5
-
-                finish = str(
-                    row[col_index - 1]
-                ).strip()
-
-                if finish == "1":
-                    color = {
-                        "red": 1.0,
-                        "green": 0.75,
-                        "blue": 0.75
-                    }
-
-                elif finish == "2":
-                    color = {
-                        "red": 0.70,
-                        "green": 0.85,
-                        "blue": 1.0
-                    }
-
-                elif finish == "3":
-                    color = {
-                        "red": 0.72,
-                        "green": 0.92,
-                        "blue": 0.72
-                    }
-
-                else:
-                    continue
-
-                cell = rowcol_to_a1(
-                    row_index,
-                    col_index
-                )
-
-                worksheet.format(
-                    cell,
-                    {
-                        "backgroundColor": color,
-                        "horizontalAlignment": "CENTER"
-                    }
-                )
+            run_with_retry(
+                worksheet.batch_format,
+                formats
+            )
 
         success_count += 1
         total_horses += len(rows)
@@ -742,11 +850,17 @@ for index, race in enumerate(race_list, start=1):
             len(rows)
         ])
 
+        past_count = sum(
+            1
+            for r in rows
+            for i in range(4)
+            if r[11 + i * 5]
+        )
+
         print(
             f"成功：{sheet_name} "
             f"出走馬数 {len(rows)} "
-            f"過去走取得数 "
-            f"{sum(1 for r in rows for i in range(4) if r[11+i*5])}"
+            f"過去走取得数 {past_count}"
         )
 
     except Exception as e:
@@ -771,7 +885,9 @@ for index, race in enumerate(race_list, start=1):
         print(f"失敗：{course}{race_no}R")
         print("原因:", str(e))
 
-    time.sleep(REQUEST_INTERVAL)
+    # 次のレースまで待機
+    if index < len(race_list):
+        time.sleep(REQUEST_INTERVAL)
 
 
 # ==========================================
@@ -780,12 +896,16 @@ for index, race in enumerate(race_list, start=1):
 
 if summary_rows:
 
-    summary_ws.update(
+    run_with_retry(
+        summary_ws.update,
         values=summary_rows,
         range_name="A2"
     )
 
-summary_ws.freeze(rows=1)
+run_with_retry(
+    summary_ws.freeze,
+    rows=1
+)
 
 
 # ==========================================
@@ -821,3 +941,10 @@ if failed_races:
         )
 
 print("================================")
+
+# 失敗があればログ上でも異常終了にする
+if failure_count > 0:
+    raise RuntimeError(
+        f"{failure_count}レースの取得に失敗しました。"
+        "ログを確認してください。"
+    )
