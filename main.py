@@ -10,21 +10,27 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from bs4 import BeautifulSoup
 from gspread.utils import rowcol_to_a1, ValidationConditionType
+from google.oauth2.credentials import Credentials
 
 
 # ==========================================
 # Google認証・共通設定
 # ==========================================
 
-service_account_info = json.loads(
-    os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]
+oauth_token_info = json.loads(
+    os.environ["GOOGLE_OAUTH_TOKEN_JSON"]
 )
 
-gc = gspread.service_account_from_dict(
-    service_account_info
+creds = Credentials.from_authorized_user_info(
+    oauth_token_info,
+    scopes=[
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive"
+    ]
 )
 
-google_user_email = os.environ["GOOGLE_SHEETS_EMAIL"]
+gc = gspread.authorize(creds)
+
 
 session = requests.Session()
 
@@ -548,13 +554,6 @@ def make_unique_sheet_name(
 # ==========================================
 
 spreadsheet = gc.create(file_name)
-
-# 自分のGoogleアカウントにも共有する
-spreadsheet.share(
-    google_user_email,
-    perm_type="user",
-    role="writer"
-)
 
 print("スプレッドシート作成成功")
 print("ファイル名:", file_name)
