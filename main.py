@@ -1,3 +1,1147 @@
+import os
+import re
+import time
+import json
+import requests
+import gspread
+
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+from bs4 import BeautifulSoup
+from gspread.utils import rowcol_to_a1, ValidationConditionType
+from google.oauth2.credentials import Credentials
+
+
+# ==========================================
+# Google認証・共通設定
+# ==========================================
+
+oauth_token_info = json.loads(
+    os.environ["GOOGLE_OAUTH_TOKEN_JSON"]
+)
+
+creds = Credentials.from_authorized_user_info(
+    oauth_token_info,
+    scopes=[
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive"
+    ]
+)
+
+gc = gspread.authorize(creds)
+
+session = requests.Session()
+
+session.headers.update({
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
+    "Referer": "https://race.netkeiba.com/"
+})
+
+COURSE_CODES = {
+    "01": "札幌",
+    "02": "函館",
+    "03": "福島",
+    "04": "新潟",
+    "05": "東京",
+    "06": "中山",
+    "07": "中京",
+    "08": "京都",
+    "09": "阪神",
+    "10": "小倉"
+}
+
+MARKS = ["◎", "〇", "△", "▲", "☆", "✓", "×"]
+
+REQUEST_INTERVAL = 8
+MAX_RETRIES = 5
+
+
+# ==========================================
+# Google Sheets API再試行処理
+# ==========================================
+
+def run_with_retry(func, *args, **kwargs):
+
+    for attempt in range(MAX_RETRIES):
+
+        try:
+            return func(*args, **kwargs)
+
+        except Exception as e:
+
+            error_text = str(e)
+
+            retryable = any(
+                code in error_text
+                for code in ["429", "500", "502", "503", "504"]
+            )
+
+            if not retryable:
+                raise
+
+            if attempt == MAX_RETRIES - 1:
+                raise
+
+            wait_seconds = 15 * (attempt + 1)
+
+            print(
+                f"Google Sheets APIエラー。"
+                f"{wait_seconds}秒待って再試行します。"
+            )
+            print(error_text)
+
+            time.sleep(wait_seconds)
+
+
+# ==========================================
+# 開催日設定
+# ==========================================
+
+target_date = os.environ.get("TARGET_DATE", "").strip()
+auto_date = os.environ.get("AUTO_DATE", "").strip()
+
+if target_date:
+    race_date = target_date
+
+elif auto_date == "1":
+    today = datetime.now(
+        ZoneInfo("Asia/Tokyo")
+    ).date()
+
+    race_date = (
+        today + timedelta(days=1)
+    ).strftime("%Y%m%d")
+
+else:
+    race_date = input(
+        "開催日を入力してください（例：20261227）："
+    ).strip()
+
+if not re.fullmatch(r"\d{8}", race_date):
+    raise ValueError("開催日はYYYYMMDD形式で入力してください")
+
+datetime.strptime(race_date, "%Y%m%d")
+
+file_name = (
+    datetime.strptime(race_date, "%Y%m%d").strftime("%Y-%m-%d")
+    + "_出馬表"
+)
+
+
+# ==========================================
+# 開催一覧・レースID取得
+# ==========================================
+
+list_url = (
+    "https://race.netkeiba.com/top/"
+    f"race_list_sub.html?kaisai_date={race_date}"
+)
+
+response = session.get(list_url, timeout=30)
+response.raise_for_status()
+
+soup = BeautifulSoup(response.content, "html.parser")
+
+race_ids = re.findall(
+    r"race_id=(\d{12})",
+    response.text
+)
+
+race_ids = list(dict.fromkeys(race_ids))
+
+if not race_ids:
+    raise RuntimeError(
+        "レースIDを取得できませんでした。開催一覧ページを確認してください。"
+    )
+
+if len(race_ids) > 36:
+    raise RuntimeError(
+        f"取得レース数が36件を超えています：{len(race_ids)}"
+    )
+
+race_list = []
+
+for rid in race_ids:
+
+    course_code = rid[4:6]
+    race_no = int(rid[10:12])
+
+    race_list.append({
+        "race_id": rid,
+        "course": COURSE_CODES.get(course_code, "不明"),
+        "race_no": race_no
+    })
+
+race_list.sort(
+    key=lambda x: (x["course"], x["race_no"])
+)
+
+print("================================")
+print("開催日:", race_date)
+print("取得レース数:", len(race_list))
+print("ファイル名:", file_name)
+print("================================")
+
+for race in race_list:
+    print(
+        race["course"],
+        race["race_no"],
+        "R",
+        race["race_id"]
+    )
+
+
+# ==========================================
+# 共通関数
+# ==========================================
+
+def get_text(element):
+
+    if element is None:
+        return ""
+
+    return element.get_text(" ", strip=True)
+
+
+def get_race_name(soup):
+
+    for selector in [".RaceName", ".RaceName span"]:
+
+        element = soup.select_one(selector)
+
+        if element:
+            name = get_text(element)
+
+            if name:
+                return name
+
+    title = get_text(soup.title)
+
+    if title:
+
+        name = title.split("|")[0].strip()
+        name = name.replace("5走表示", "").strip()
+        name = name.replace("出馬表", "").strip()
+
+        if name:
+            return name
+
+    return "レース名不明"
+
+
+def get_weight(text):
+
+    match = re.search(r"(\d{3})kg", text)
+
+    weight = match.group(1) if match else ""
+
+    change_match = re.search(r"kg\s*\(([^)]+)\)", text)
+
+    change = change_match.group(1) if change_match else ""
+
+    return weight, change
+
+
+def get_jockey(td):
+
+    if td is None:
+        return ""
+
+    for a in td.find_all("a"):
+
+        href = a.get("href", "")
+
+        if "jockey" in href:
+
+            name = get_text(a)
+
+            if name:
+                return name
+
+    text = get_text(td)
+
+    match = re.search(r"([^\s]+)\s+\d{2}\.\d", text)
+
+    return match.group(1) if match else ""
+
+
+def get_distance(text):
+
+    match = re.search(
+        r"(芝|ダート|ダ|障)\s*(\d{3,4})",
+        text
+    )
+
+    if not match:
+        return ""
+
+    surface = match.group(1)
+
+    if surface == "ダート":
+        surface = "ダ"
+
+    return f"{surface}{match.group(2)}"
+
+
+# ==========================================
+# 過去4走取得
+# ==========================================
+
+def get_past_records(past_cells):
+
+    records = []
+
+    if not past_cells:
+        return records
+
+    items = []
+
+    for cell in past_cells:
+
+        data_items = cell.select(".Data_Item")
+
+        if data_items:
+            items.extend(data_items)
+
+        elif cell.select_one(".Data01"):
+            items.append(cell)
+
+    unique_items = []
+    seen = set()
+
+    for item in items:
+
+        item_text = get_text(item)
+
+        if item_text not in seen:
+
+            seen.add(item_text)
+            unique_items.append(item)
+
+    for item in unique_items:
+
+        data01 = item.select_one(".Data01")
+
+        venue = ""
+        finish = ""
+
+        if data01:
+
+            spans = data01.find_all(
+                "span",
+                recursive=False
+            )
+
+            if spans:
+
+                date_place = get_text(spans[0])
+
+                date_place = re.sub(
+                    r"^\d{4}\.\d{2}\.\d{2}\s*",
+                    "",
+                    date_place
+                )
+
+                venue = date_place.strip()
+
+            finish_node = data01.select_one(".Num")
+
+            if finish_node:
+                finish = get_text(finish_node)
+
+        race_name = get_text(
+            item.select_one(".Data02")
+        )
+
+        distance_text = get_text(
+            item.select_one(".Data05")
+        )
+
+        distance = get_distance(distance_text)
+
+        last3f_text = get_text(
+            item.select_one(".Data06")
+        )
+
+        last3f_match = re.search(
+            r"\((\d{2}\.\d)\)",
+            last3f_text
+        )
+
+        last3f = (
+            last3f_match.group(1)
+            if last3f_match
+            else ""
+        )
+
+        if any([venue, race_name, finish, distance, last3f]):
+
+            records.append({
+                "場所": venue,
+                "レース名": race_name,
+                "距離": distance,
+                "着順": finish,
+                "上がり3F": last3f
+            })
+
+    return records[:4]
+
+
+# ==========================================
+# 出馬表取得
+# ==========================================
+
+def get_race_data(race):
+
+    rid = race["race_id"]
+
+    url = (
+        "https://race.netkeiba.com/race/"
+        f"shutuba_past.html?race_id={rid}"
+    )
+
+    response = session.get(url, timeout=30)
+    response.raise_for_status()
+
+    soup = BeautifulSoup(
+        response.content,
+        "html.parser"
+    )
+
+    race_name = get_race_name(soup)
+
+    table = soup.select_one("table.Shutuba_Table")
+
+    if table is None:
+        raise RuntimeError("出馬表テーブルが見つかりません")
+
+    horse_rows = table.select("tr.HorseList")
+
+    if not horse_rows:
+        raise RuntimeError("出走馬データが見つかりません")
+
+    headers = [
+        "枠番",
+        "馬番",
+        "印",
+        "馬名",
+        "騎手",
+        "斤量",
+        "馬体重",
+        "前走比",
+        "父",
+        "母",
+        "母父"
+    ]
+
+    for i in range(1, 5):
+
+        number = ["一", "二", "三", "四"][i - 1]
+
+        headers.extend([
+            f"{number}走前\nレース名",
+            f"{number}走前\n場所",
+            f"{number}走前\n距離",
+            f"{number}走前\n着順",
+            f"{number}走前\n上がり3F"
+        ])
+
+    rows = []
+
+    for tr in horse_rows:
+
+        tds = tr.find_all("td", recursive=False)
+
+        if len(tds) < 5:
+            continue
+
+        frame = get_text(tds[0])
+        horse_no = get_text(tds[1])
+
+        horse_info = tr.select_one("td.Horse_Info")
+
+        if horse_info is None:
+            continue
+
+        father = get_text(
+            horse_info.select_one(".Horse01")
+        )
+
+        horse_name_element = horse_info.select_one(
+            ".Horse02 a"
+        )
+
+        if horse_name_element is None:
+
+            horse_name_element = horse_info.select_one(
+                ".Horse02"
+            )
+
+        horse_name = get_text(horse_name_element)
+
+        mother = get_text(
+            horse_info.select_one(".Horse03")
+        )
+
+        mother_father = get_text(
+            horse_info.select_one(".Horse04")
+        ).strip("()（） ")
+
+        weight_text = get_text(
+            horse_info.select_one(".Weight")
+        )
+
+        weight, weight_change = get_weight(weight_text)
+
+        jockey_td = tr.select_one("td.Jockey")
+
+        jockey = get_jockey(jockey_td)
+
+        jockey_text = get_text(jockey_td)
+
+        burden_match = re.search(
+            r"(\d{2}\.\d)",
+            jockey_text
+        )
+
+        burden = (
+            burden_match.group(1)
+            if burden_match
+            else ""
+        )
+
+        past_tds = tr.select("td.Past")
+
+        past_records = get_past_records(past_tds)
+
+        row = [
+            frame,
+            horse_no,
+            "",
+            horse_name,
+            jockey,
+            burden,
+            weight,
+            weight_change,
+            father,
+            mother,
+            mother_father
+        ]
+
+        for i in range(4):
+
+            if i < len(past_records):
+
+                past = past_records[i]
+
+                row.extend([
+                    past["レース名"],
+                    past["場所"],
+                    past["距離"],
+                    past["着順"],
+                    past["上がり3F"]
+                ])
+
+            else:
+
+                row.extend(["", "", "", "", ""])
+
+        rows.append(row)
+
+    if not rows:
+        raise RuntimeError("出走馬データを整理できませんでした")
+
+    return race_name, headers, rows
+
+
+# ==========================================
+# シート名整理
+# ==========================================
+
+def clean_sheet_name(name):
+
+    name = re.sub(
+        r'[\[\]:*?/\\]',
+        '',
+        str(name)
+    )
+
+    name = name.strip()
+
+    return name[:100] if name else "レース名不明"
+
+
+def make_unique_sheet_name(
+    base_name,
+    used_names,
+    course,
+    race_no
+):
+
+    base_name = clean_sheet_name(base_name)
+
+    if base_name not in used_names:
+
+        used_names.add(base_name)
+        return base_name
+
+    suffix = f"_{course}{race_no:02d}R"
+
+    new_name = base_name[:100-len(suffix)] + suffix
+
+    counter = 2
+
+    while new_name in used_names:
+
+        extra = f"_{counter}"
+
+        new_name = (
+            base_name[:100-len(suffix)-len(extra)]
+            + suffix
+            + extra
+        )
+
+        counter += 1
+
+    used_names.add(new_name)
+
+    return new_name
+
+
+# ==========================================
+# 過去走の着順セルの色付け
+# ==========================================
+
+def make_past_formats(rows):
+
+    formats = []
+
+    for row_index, row in enumerate(rows, start=2):
+
+        for past_index in range(4):
+
+            # 着順列：15、20、25、30列目
+            col_index = 15 + past_index * 5
+
+            finish = str(
+                row[col_index - 1]
+            ).strip()
+
+            if finish == "1":
+
+                color = {
+                    "red": 1.0,
+                    "green": 0.75,
+                    "blue": 0.75
+                }
+
+            elif finish == "2":
+
+                color = {
+                    "red": 0.70,
+                    "green": 0.85,
+                    "blue": 1.0
+                }
+
+            elif finish == "3":
+
+                color = {
+                    "red": 0.72,
+                    "green": 0.92,
+                    "blue": 0.72
+                }
+
+            else:
+                continue
+
+            cell = rowcol_to_a1(
+                row_index,
+                col_index
+            )
+
+            formats.append({
+                "range": cell,
+                "format": {
+                    "backgroundColor": color,
+                    "horizontalAlignment": "CENTER",
+                    "verticalAlignment": "MIDDLE"
+                }
+            })
+
+    return formats
+
+
+# ==========================================
+# 枠番セルをJRAの枠色で塗り分け
+# ==========================================
+
+def make_frame_formats(rows):
+
+    frame_colors = {
+        "1": {
+            "backgroundColor": {
+                "red": 1.0,
+                "green": 1.0,
+                "blue": 1.0
+            },
+            "foregroundColor": {
+                "red": 0.0,
+                "green": 0.0,
+                "blue": 0.0
+            }
+        },
+        "2": {
+            "backgroundColor": {
+                "red": 0.15,
+                "green": 0.15,
+                "blue": 0.15
+            },
+            "foregroundColor": {
+                "red": 1.0,
+                "green": 1.0,
+                "blue": 1.0
+            }
+        },
+        "3": {
+            "backgroundColor": {
+                "red": 0.85,
+                "green": 0.10,
+                "blue": 0.12
+            },
+            "foregroundColor": {
+                "red": 1.0,
+                "green": 1.0,
+                "blue": 1.0
+            }
+        },
+        "4": {
+            "backgroundColor": {
+                "red": 0.15,
+                "green": 0.38,
+                "blue": 0.75
+            },
+            "foregroundColor": {
+                "red": 1.0,
+                "green": 1.0,
+                "blue": 1.0
+            }
+        },
+        "5": {
+            "backgroundColor": {
+                "red": 1.0,
+                "green": 0.85,
+                "blue": 0.10
+            },
+            "foregroundColor": {
+                "red": 0.0,
+                "green": 0.0,
+                "blue": 0.0
+            }
+        },
+        "6": {
+            "backgroundColor": {
+                "red": 0.10,
+                "green": 0.55,
+                "blue": 0.25
+            },
+            "foregroundColor": {
+                "red": 1.0,
+                "green": 1.0,
+                "blue": 1.0
+            }
+        },
+        "7": {
+            "backgroundColor": {
+                "red": 1.0,
+                "green": 0.50,
+                "blue": 0.08
+            },
+            "foregroundColor": {
+                "red": 0.0,
+                "green": 0.0,
+                "blue": 0.0
+            }
+        },
+        "8": {
+            "backgroundColor": {
+                "red": 0.92,
+                "green": 0.48,
+                "blue": 0.68
+            },
+            "foregroundColor": {
+                "red": 0.0,
+                "green": 0.0,
+                "blue": 0.0
+            }
+        }
+    }
+
+    formats = []
+
+    for row_index, row in enumerate(rows, start=2):
+
+        frame = str(row[0]).strip()
+
+        if frame not in frame_colors:
+            continue
+
+        formats.append({
+            "range": f"A{row_index}",
+            "format": {
+                "backgroundColor": frame_colors[frame]["backgroundColor"],
+                "textFormat": {
+                    "bold": True,
+                    "foregroundColor": frame_colors[frame]["foregroundColor"]
+                },
+                "horizontalAlignment": "CENTER",
+                "verticalAlignment": "MIDDLE"
+            }
+        })
+
+    return formats
+
+
+# ==========================================
+# 列幅・文字折り返し・行高さを設定
+# ==========================================
+
+def set_compact_layout(worksheet, last_row):
+
+    column_widths = [
+        35,   # A：枠番
+        40,   # B：馬番
+        40,   # C：印
+        120,  # D：馬名
+        75,   # E：騎手
+        45,   # F：斤量
+        55,   # G：馬体重
+        45,   # H：前走比
+        75,   # I：父
+        75,   # J：母
+        75    # K：母父
+    ]
+
+    for _ in range(4):
+        column_widths.extend([
+            85,  # レース名
+            45,  # 場所
+            45,  # 距離
+            40,  # 着順
+            55   # 上がり3F
+        ])
+
+    requests_body = []
+
+    # 各列の幅を設定
+    for index, width in enumerate(column_widths):
+
+        requests_body.append({
+            "updateDimensionProperties": {
+                "range": {
+                    "sheetId": worksheet.id,
+                    "dimension": "COLUMNS",
+                    "startIndex": index,
+                    "endIndex": index + 1
+                },
+                "properties": {
+                    "pixelSize": width
+                },
+                "fields": "pixelSize"
+            }
+        })
+
+    # ヘッダー行の高さ
+    requests_body.append({
+        "updateDimensionProperties": {
+            "range": {
+                "sheetId": worksheet.id,
+                "dimension": "ROWS",
+                "startIndex": 0,
+                "endIndex": 1
+            },
+            "properties": {
+                "pixelSize": 42
+            },
+            "fields": "pixelSize"
+        }
+    })
+
+    # 先に列幅とヘッダー行の高さを設定
+    run_with_retry(
+        worksheet.spreadsheet.batch_update,
+        {"requests": requests_body}
+    )
+
+    # データ部分の文字を折り返して表示
+    last_col_letter = rowcol_to_a1(
+        1,
+        len(column_widths)
+    ).replace("1", "")
+
+    if last_row >= 2:
+        run_with_retry(
+            worksheet.format,
+            f"A2:{last_col_letter}{last_row}",
+            {
+                "wrapStrategy": "WRAP",
+                "verticalAlignment": "MIDDLE",
+                "horizontalAlignment": "CENTER"
+            }
+        )
+
+        # 折り返し設定後にデータ行の高さを自動調整
+        run_with_retry(
+            worksheet.spreadsheet.batch_update,
+            {
+                "requests": [{
+                    "autoResizeDimensions": {
+                        "dimensions": {
+                            "sheetId": worksheet.id,
+                            "dimension": "ROWS",
+                            "startIndex": 1,
+                            "endIndex": last_row
+                        }
+                    }
+                }]
+            }
+        )
+
+
+# ==========================================
+# Googleスプレッドシート作成
+# ==========================================
+
+spreadsheet = run_with_retry(
+    gc.create,
+    file_name
+)
+
+print("スプレッドシート作成成功")
+print("ファイル名:", file_name)
+print("URL:", spreadsheet.url)
+
+summary_ws = spreadsheet.sheet1
+
+run_with_retry(
+    summary_ws.update,
+    values=[[
+        "競馬場",
+        "レース番号",
+        "レース名",
+        "結果",
+        "出走頭数"
+    ]],
+    range_name="A1"
+)
+
+run_with_retry(
+    summary_ws.format,
+    "A1:E1",
+    {
+        "backgroundColor": {
+            "red": 0.20,
+            "green": 0.30,
+            "blue": 0.45
+        },
+        "textFormat": {
+            "bold": True,
+            "foregroundColor": {
+                "red": 1,
+                "green": 1,
+                "blue": 1
+            }
+        }
+    }
+)
+
+run_with_retry(
+    summary_ws.freeze,
+    rows=1
+)
+
+used_names = {"一覧"}
+
+summary_rows = []
+
+success_count = 0
+failure_count = 0
+total_horses = 0
+
+failed_races = []
+
+
+# ==========================================
+# 全レース処理
+# ==========================================
+
+for index, race in enumerate(race_list, start=1):
+
+    course = race["course"]
+    race_no = race["race_no"]
+    rid = race["race_id"]
+
+    print(
+        f"\n[{index}/{len(race_list)}] "
+        f"{course}{race_no}R 取得中..."
+    )
+
+    try:
+
+        race_name, headers, rows = get_race_data(race)
+
+        sheet_name = make_unique_sheet_name(
+            race_name,
+            used_names,
+            course,
+            race_no
+        )
+
+        worksheet = run_with_retry(
+            spreadsheet.add_worksheet,
+            title=sheet_name,
+            rows=max(100, len(rows) + 10),
+            cols=len(headers) + 5
+        )
+
+        # 出馬表データを書き込み
+        run_with_retry(
+            worksheet.update,
+            values=[headers] + rows,
+            range_name="A1"
+        )
+
+        last_row = len(rows) + 1
+
+        # 印のプルダウン
+        if last_row >= 2:
+
+            run_with_retry(
+                worksheet.add_validation,
+                f"C2:C{last_row}",
+                ValidationConditionType.one_of_list,
+                MARKS,
+                strict=True,
+                showCustomUi=True
+            )
+
+        # ヘッダー装飾
+        last_col_letter = (
+            rowcol_to_a1(
+                1,
+                len(headers)
+            ).replace("1", "")
+        )
+
+        run_with_retry(
+            worksheet.format,
+            f"A1:{last_col_letter}1",
+            {
+                "backgroundColor": {
+                    "red": 0.20,
+                    "green": 0.30,
+                    "blue": 0.45
+                },
+                "textFormat": {
+                    "bold": True,
+                    "foregroundColor": {
+                        "red": 1,
+                        "green": 1,
+                        "blue": 1
+                    }
+                },
+                "horizontalAlignment": "CENTER",
+                "verticalAlignment": "MIDDLE",
+                "wrapStrategy": "WRAP"
+            }
+        )
+
+        # 先頭行を固定
+        run_with_retry(
+            worksheet.freeze,
+            rows=1
+        )
+
+        # 列幅・文字折り返し・行の高さを設定
+        set_compact_layout(
+            worksheet,
+            last_row
+        )
+
+        # 枠番セルをJRAの枠色で塗り分け
+        frame_formats = make_frame_formats(rows)
+
+        if frame_formats:
+            run_with_retry(
+                worksheet.batch_format,
+                frame_formats
+            )
+
+        # 過去走の着順セル色付け
+        past_formats = make_past_formats(rows)
+
+        if past_formats:
+            run_with_retry(
+                worksheet.batch_format,
+                past_formats
+            )
+
+        success_count += 1
+        total_horses += len(rows)
+
+        summary_rows.append([
+            course,
+            f"{race_no}R",
+            race_name,
+            "成功",
+            len(rows)
+        ])
+
+        past_count = sum(
+            1
+            for r in rows
+            for i in range(4)
+            if r[11 + i * 5]
+        )
+
+        print(
+            f"成功：{sheet_name} "
+            f"出走馬数 {len(rows)} "
+            f"過去走取得数 {past_count}"
+        )
+
+    except Exception as e:
+
+        failure_count += 1
+
+        failed_races.append({
+            "race_id": rid,
+            "course": course,
+            "race_no": race_no,
+            "error": str(e)
+        })
+
+        summary_rows.append([
+            course,
+            f"{race_no}R",
+            "",
+            "失敗",
+            0
+        ])
+
+        print(f"失敗：{course}{race_no}R")
+        print("原因:", str(e))
+
+    # 次のレースまで待機
+    if index < len(race_list):
+        time.sleep(REQUEST_INTERVAL)
+
+
+# ==========================================
 # 一覧シート更新
 # ==========================================
 
