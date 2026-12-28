@@ -58,6 +58,7 @@ COURSE_CODES = {
 MARKS = ["◎", "〇", "△", "▲", "☆", "✓", "×"]
 
 REQUEST_INTERVAL = 8
+HISTORY_REQUEST_INTERVAL = 1.0
 MAX_RETRIES = 5
 
 
@@ -379,6 +380,14 @@ def get_past_records(past_cells):
             else ""
         )
 
+        race_id = ""
+        for link in item.select("a[href]"):
+            href = link.get("href", "")
+            match = re.search(r"race_id=(\d{12})", href)
+            if match:
+                race_id = match.group(1)
+                break
+
         if any([venue, race_name, finish, distance, last3f]):
 
             records.append({
@@ -386,17 +395,103 @@ def get_past_records(past_cells):
                 "レース名": race_name,
                 "距離": distance,
                 "着順": finish,
-                "上がり3F": last3f
+                "上がり3F": last3f,
+                "レースID": race_id,
+                "上がり順位": None
             })
 
     return records[:4]
+
+
+def get_result_last3f_map(race_id, cache):
+    """過去レースの全出走馬の上がり3Fを取得する。"""
+
+    if not race_id:
+        return {}
+
+    if race_id in cache:
+        return cache[race_id]
+
+    url = (
+        "https://race.netkeiba.com/race/result.html"
+        f"?race_id={race_id}"
+    )
+
+    try:
+        response = session.get(url, timeout=30)
+        response.raise_for_status()
+        soup = BeautifulSoup(response.content, "html.parser")
+
+        table = soup.select_one("table.RaceTable01")
+        if table is None:
+            table = soup.select_one("table")
+
+        if table is None:
+            cache[race_id] = {}
+            return {}
+
+        header_rows = table.select("tr")
+        header_labels = []
+        for header_row in header_rows:
+            ths = header_row.find_all(["th", "td"], recursive=False)
+            labels = [get_text(th) for th in ths]
+            if any("上り" in label or "上がり" in label for label in labels):
+                header_labels = labels
+                break
+
+        last3f_index = None
+        for i, label in enumerate(header_labels):
+            if "上り" in label or "上がり" in label:
+                last3f_index = i
+                break
+
+        result_map = {}
+        for tr in table.select("tr.HorseList"):
+            tds = tr.find_all("td", recursive=False)
+            if not tds:
+                continue
+
+            # 通常のJRA/Netkeiba結果表では「上り」列をヘッダーから特定。
+            candidate = ""
+            if last3f_index is not None and last3f_index < len(tds):
+                candidate = get_text(tds[last3f_index])
+
+            # ヘッダー構造が異なる場合は、行内の小数2桁タイムから候補を探す。
+            if not re.search(r"^\d{2}\.\d$", candidate):
+                for td in reversed(tds):
+                    value = get_text(td)
+                    if re.fullmatch(r"\d{2}\.\d", value):
+                        candidate = value
+                        break
+
+            if re.fullmatch(r"\d{2}\.\d", candidate):
+                result_map.setdefault(candidate, 0)
+                result_map[candidate] += 1
+
+        # 同タイムは同順位。順位は「それより速いタイムの数＋1」。
+        times = sorted(float(value) for value in result_map)
+        ranks = {}
+        for value in result_map:
+            numeric = float(value)
+            ranks[value] = 1 + sum(1 for other in times if other < numeric)
+
+        cache[race_id] = ranks
+        return ranks
+
+    except Exception as e:
+        print(f"過去レース結果の取得失敗 {race_id}: {e}")
+        cache[race_id] = {}
+        return {}
+
+    finally:
+        time.sleep(HISTORY_REQUEST_INTERVAL)
 
 
 # ==========================================
 # 出馬表取得
 # ==========================================
 
-def get_race_data(race):
+def get_race_data(race, history_result_cache):
 
     rid = race["race_id"]
 
@@ -415,6 +510,13 @@ def get_race_data(race):
 
     race_name = get_race_name(soup)
 
+    race_data_text = get_text(soup.select_one(".RaceData01"))
+    current_distance_text = get_distance(race_data_text)
+    current_surface_match = re.match(r"(芝|ダ|障)", current_distance_text)
+    current_surface = current_surface_match.group(1) if current_surface_match else ""
+    current_distance_match = re.search(r"(\d{3,4})", current_distance_text)
+    current_distance = int(current_distance_match.group(1)) if current_distance_match else None
+
     table = soup.select_one("table.Shutuba_Table")
 
     if table is None:
@@ -426,23 +528,12 @@ def get_race_data(race):
         raise RuntimeError("出走馬データが見つかりません")
 
     headers = [
-        "枠番",
-        "馬番",
-        "印",
-        "馬名",
-        "騎手",
-        "斤量",
-        "馬体重",
-        "前走比",
-        "父",
-        "母",
-        "母父"
+        "枠番", "馬番", "印", "馬名", "騎手", "斤量",
+        "馬体重", "前走比", "父", "母", "母父"
     ]
 
     for i in range(1, 5):
-
         number = ["一", "二", "三", "四"][i - 1]
-
         headers.extend([
             f"{number}走前\nレース名",
             f"{number}走前\n場所",
@@ -452,11 +543,11 @@ def get_race_data(race):
         ])
 
     rows = []
+    horse_past_records = []
 
     for tr in horse_rows:
 
         tds = tr.find_all("td", recursive=False)
-
         if len(tds) < 5:
             continue
 
@@ -464,91 +555,42 @@ def get_race_data(race):
         horse_no = get_text(tds[1])
 
         horse_info = tr.select_one("td.Horse_Info")
-
         if horse_info is None:
             continue
 
-        father = get_text(
-            horse_info.select_one(".Horse01")
-        )
-
-        horse_name_element = horse_info.select_one(
-            ".Horse02 a"
-        )
-
+        father = get_text(horse_info.select_one(".Horse01"))
+        horse_name_element = horse_info.select_one(".Horse02 a")
         if horse_name_element is None:
-
-            horse_name_element = horse_info.select_one(
-                ".Horse02"
-            )
-
+            horse_name_element = horse_info.select_one(".Horse02")
         horse_name = get_text(horse_name_element)
+        mother = get_text(horse_info.select_one(".Horse03"))
+        mother_father = get_text(horse_info.select_one(".Horse04")).strip("()（） ")
 
-        mother = get_text(
-            horse_info.select_one(".Horse03")
-        )
-
-        mother_father = get_text(
-            horse_info.select_one(".Horse04")
-        ).strip("()（） ")
-
-        weight_text = get_text(
-            horse_info.select_one(".Weight")
-        )
-
+        weight_text = get_text(horse_info.select_one(".Weight"))
         weight, weight_change = get_weight(weight_text)
 
         jockey_td = tr.select_one("td.Jockey")
-
         jockey = get_jockey(jockey_td)
-
         jockey_text = get_text(jockey_td)
+        burden_match = re.search(r"(\d{2}\.\d)", jockey_text)
+        burden = burden_match.group(1) if burden_match else ""
 
-        burden_match = re.search(
-            r"(\d{2}\.\d)",
-            jockey_text
-        )
-
-        burden = (
-            burden_match.group(1)
-            if burden_match
-            else ""
-        )
-
-        past_tds = tr.select("td.Past")
-
-        past_records = get_past_records(past_tds)
+        past_records = get_past_records(tr.select("td.Past"))
+        horse_past_records.append(past_records)
 
         row = [
-            frame,
-            horse_no,
-            "",
-            horse_name,
-            jockey,
-            burden,
-            weight,
-            weight_change,
-            father,
-            mother,
-            mother_father
+            frame, horse_no, "", horse_name, jockey, burden,
+            weight, weight_change, father, mother, mother_father
         ]
 
         for i in range(4):
-
             if i < len(past_records):
-
                 past = past_records[i]
-
                 row.extend([
-                    past["レース名"],
-                    past["場所"],
-                    past["距離"],
-                    past["着順"],
-                    past["上がり3F"]
+                    past["レース名"], past["場所"], past["距離"],
+                    past["着順"], past["上がり3F"]
                 ])
-
             else:
-
                 row.extend(["", "", "", "", ""])
 
         rows.append(row)
@@ -556,7 +598,25 @@ def get_race_data(race):
     if not rows:
         raise RuntimeError("出走馬データを整理できませんでした")
 
-    return race_name, headers, rows
+    # 各過去レースの全出走馬の上がり3Fを取得し、各馬の過去走順位を付与。
+    past_rank_rows = []
+    for records in horse_past_records:
+        rank_row = []
+        for past in records:
+            race_id = past.get("レースID", "")
+            rank_map = get_result_last3f_map(race_id, history_result_cache)
+            rank_row.append(rank_map.get(past.get("上がり3F", "")))
+        while len(rank_row) < 4:
+            rank_row.append(None)
+        past_rank_rows.append(rank_row[:4])
+
+    race_info = {
+        "surface": current_surface,
+        "distance": current_distance,
+        "distance_text": current_distance_text
+    }
+
+    return race_name, headers, rows, race_info, past_rank_rows
 
 
 # ==========================================
@@ -668,6 +728,39 @@ def make_past_formats(rows):
                 "range": cell,
                 "format": {
                     "backgroundColor": color,
+                    "horizontalAlignment": "CENTER",
+                    "verticalAlignment": "MIDDLE"
+                }
+            })
+
+    return formats
+
+
+# ==========================================
+# 過去4走の上がり3F順位を色付け
+# ==========================================
+
+def make_past_last3f_formats(past_rank_rows):
+
+    rank_colors = {
+        1: {"red": 1.0, "green": 0.93, "blue": 0.35},   # 黄色
+        2: {"red": 0.48, "green": 0.72, "blue": 1.0},   # 青色
+        3: {"red": 1.0, "green": 0.65, "blue": 0.30}  # 橙色
+    }
+
+    formats = []
+    last3f_columns = [16, 21, 26, 31]
+
+    for row_index, rank_row in enumerate(past_rank_rows, start=3):
+        for past_index, rank in enumerate(rank_row):
+            if rank not in rank_colors:
+                continue
+
+            formats.append({
+                "range": rowcol_to_a1(row_index, last3f_columns[past_index]),
+                "format": {
+                    "backgroundColor": rank_colors[rank],
+                    "textFormat": {"bold": True},
                     "horizontalAlignment": "CENTER",
                     "verticalAlignment": "MIDDLE"
                 }
@@ -804,6 +897,125 @@ def make_frame_formats(rows):
         })
 
     return formats
+
+
+# ==========================================
+# コース・距離比較表を作成
+# ==========================================
+
+def build_comparison_table(rows, race_course, race_info):
+
+    headers = ["印", "馬名"]
+    for i in range(1, 5):
+        headers.extend([
+            f"{i}走前\n同コース",
+            f"{i}走前\n距離延長",
+            f"{i}走前\n距離短縮",
+            f"{i}走前\n同距離上がり3F"
+        ])
+
+    output_rows = []
+    current_surface = race_info.get("surface", "")
+    current_distance = race_info.get("distance")
+
+    for row in rows:
+        mark = row[2]
+        horse_name = row[3]
+        summary = [mark, horse_name]
+
+        for past_index in range(4):
+            base = 11 + past_index * 5
+            past_venue = str(row[base + 1]).strip()
+            past_distance_text = str(row[base + 2]).strip()
+            past_last3f = str(row[base + 4]).strip()
+
+            surface_match = re.match(r"(芝|ダ|障)", past_distance_text)
+            past_surface = surface_match.group(1) if surface_match else ""
+            distance_match = re.search(r"(\d{3,4})", past_distance_text)
+            past_distance = int(distance_match.group(1)) if distance_match else None
+
+            same_course = (
+                bool(race_course)
+                and past_venue == race_course
+                and bool(current_surface)
+                and past_surface == current_surface
+            )
+
+            extension = (
+                current_distance is not None
+                and past_distance is not None
+                and current_distance > past_distance
+            )
+            shortening = (
+                current_distance is not None
+                and past_distance is not None
+                and current_distance < past_distance
+            )
+            same_distance_time = (
+                past_last3f
+                if current_distance is not None and past_distance == current_distance
+                else ""
+            )
+
+            summary.extend([
+                "✓" if same_course else "",
+                "✓" if extension else "",
+                "✓" if shortening else "",
+                same_distance_time
+            ])
+
+        output_rows.append(summary)
+
+    return headers, output_rows
+
+
+def format_comparison_table(worksheet, start_row, end_row, end_col):
+
+    end_col_letter = rowcol_to_a1(1, end_col).replace("1", "")
+    header_range = f"A{start_row}:{end_col_letter}{start_row}"
+
+    run_with_retry(
+        worksheet.format,
+        header_range,
+        {
+            "backgroundColor": {"red": 0.20, "green": 0.30, "blue": 0.45},
+            "textFormat": {"bold": True, "foregroundColor": {"red": 1, "green": 1, "blue": 1}},
+            "horizontalAlignment": "CENTER",
+            "verticalAlignment": "MIDDLE",
+            "wrapStrategy": "WRAP"
+        }
+    )
+
+    if end_row > start_row:
+        run_with_retry(
+            worksheet.format,
+            f"A{start_row + 1}:{end_col_letter}{end_row}",
+            {
+                "horizontalAlignment": "CENTER",
+                "verticalAlignment": "MIDDLE",
+                "wrapStrategy": "WRAP"
+            }
+        )
+
+    requests_body = [
+        {
+            "updateDimensionProperties": {
+                "range": {
+                    "sheetId": worksheet.id,
+                    "dimension": "ROWS",
+                    "startIndex": start_row - 1,
+                    "endIndex": start_row
+                },
+                "properties": {"pixelSize": 55},
+                "fields": "pixelSize"
+            }
+        }
+    ]
+
+    run_with_retry(
+        worksheet.spreadsheet.batch_update,
+        {"requests": requests_body}
+    )
 
 
 # ==========================================
@@ -988,6 +1200,7 @@ failure_count = 0
 total_horses = 0
 
 failed_races = []
+history_result_cache = {}
 
 
 # ==========================================
@@ -1007,7 +1220,10 @@ for index, race in enumerate(race_list, start=1):
 
     try:
 
-        race_name, headers, rows = get_race_data(race)
+        race_name, headers, rows, race_info, past_rank_rows = get_race_data(
+            race,
+            history_result_cache
+        )
 
         sheet_name = make_unique_sheet_name(
             race_name,
@@ -1019,8 +1235,8 @@ for index, race in enumerate(race_list, start=1):
         worksheet = run_with_retry(
             spreadsheet.add_worksheet,
             title=sheet_name,
-            rows=max(100, len(rows) + 10),
-            cols=len(headers) + 5
+            rows=max(100, len(rows) + 12),
+            cols=max(len(headers) + 5, 18)
         )
 
         # 1行目に開催日・競馬場・レース番号・レース名を表示
@@ -1154,6 +1370,59 @@ for index, race in enumerate(race_list, start=1):
                 worksheet.batch_format,
                 past_formats
             )
+
+        # 過去4走の上がり3Fを、そのレース全体の順位で色付け
+        past_last3f_formats = make_past_last3f_formats(past_rank_rows)
+        if past_last3f_formats:
+            run_with_retry(
+                worksheet.batch_format,
+                past_last3f_formats
+            )
+
+        # シート下部にコース・距離比較表を追加
+        comparison_headers, comparison_rows = build_comparison_table(
+            rows,
+            course,
+            race_info
+        )
+        comparison_start_row = last_row + 3
+        comparison_end_row = comparison_start_row + len(comparison_rows)
+
+        run_with_retry(
+            worksheet.update,
+            values=[comparison_headers] + comparison_rows,
+            range_name=f"A{comparison_start_row}"
+        )
+
+        format_comparison_table(
+            worksheet,
+            comparison_start_row,
+            comparison_end_row,
+            len(comparison_headers)
+        )
+
+        # 上がり3Fの色分け凡例
+        legend_row = comparison_end_row + 2
+        run_with_retry(
+            worksheet.update,
+            values=[[
+                "上がり3F順位：黄色＝1位（最速）／青色＝2位／橙色＝3位"
+            ]],
+            range_name=f"A{legend_row}"
+        )
+        run_with_retry(
+            worksheet.merge_cells,
+            f"A{legend_row}:R{legend_row}"
+        )
+        run_with_retry(
+            worksheet.format,
+            f"A{legend_row}:R{legend_row}",
+            {
+                "textFormat": {"bold": True},
+                "horizontalAlignment": "LEFT",
+                "verticalAlignment": "MIDDLE"
+            }
+        )
 
         success_count += 1
         total_horses += len(rows)
