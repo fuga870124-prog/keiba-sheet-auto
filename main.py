@@ -904,15 +904,14 @@ def make_frame_formats(rows):
 # ==========================================
 
 def build_comparison_table(rows, race_course, race_info):
+    """比較表は前走のみを対象にする。"""
 
-    headers = ["印", "馬名"]
-    for i in range(1, 5):
-        headers.extend([
-            f"{i}走前\n同コース",
-            f"{i}走前\n距離延長",
-            f"{i}走前\n距離短縮",
-            f"{i}走前\n同距離上がり3F"
-        ])
+    # A：印、B:D：馬名、E：同コース、F：距離延長、
+    # G：距離短縮、H：同距離時の上がり3F、I:R：メモ欄
+    headers = [
+        "印", "馬名", "", "", "前走コース一致",
+        "距離延長", "距離短縮", "前走同距離上がり3F", "メモ"
+    ]
 
     output_rows = []
     current_surface = race_info.get("surface", "")
@@ -921,62 +920,63 @@ def build_comparison_table(rows, race_course, race_info):
     for row in rows:
         mark = row[2]
         horse_name = row[3]
-        summary = [mark, horse_name]
 
-        for past_index in range(4):
-            base = 11 + past_index * 5
-            past_venue = str(row[base + 1]).strip()
-            past_distance_text = str(row[base + 2]).strip()
-            past_last3f = str(row[base + 4]).strip()
+        # 過去走データの先頭5列が前走
+        base = 11
+        past_venue = str(row[base + 1]).strip()
+        past_distance_text = str(row[base + 2]).strip()
+        past_last3f = str(row[base + 4]).strip()
 
-            surface_match = re.match(r"(芝|ダ|障)", past_distance_text)
-            past_surface = surface_match.group(1) if surface_match else ""
-            distance_match = re.search(r"(\d{3,4})", past_distance_text)
-            past_distance = int(distance_match.group(1)) if distance_match else None
+        surface_match = re.match(r"(芝|ダ|障)", past_distance_text)
+        past_surface = surface_match.group(1) if surface_match else ""
+        distance_match = re.search(r"(\d{3,4})", past_distance_text)
+        past_distance = int(distance_match.group(1)) if distance_match else None
 
-            same_course = (
-                bool(race_course)
-                and past_venue == race_course
-                and bool(current_surface)
-                and past_surface == current_surface
-            )
+        same_course = (
+            bool(race_course)
+            and past_venue == race_course
+            and bool(current_surface)
+            and past_surface == current_surface
+        )
 
-            extension = (
-                current_distance is not None
-                and past_distance is not None
-                and current_distance > past_distance
-            )
-            shortening = (
-                current_distance is not None
-                and past_distance is not None
-                and current_distance < past_distance
-            )
-            same_distance_time = (
-                past_last3f
-                if current_distance is not None and past_distance == current_distance
-                else ""
-            )
+        extension = (
+            current_distance is not None
+            and past_distance is not None
+            and current_distance > past_distance
+        )
+        shortening = (
+            current_distance is not None
+            and past_distance is not None
+            and current_distance < past_distance
+        )
+        same_distance_time = (
+            past_last3f
+            if current_distance is not None and past_distance == current_distance
+            else ""
+        )
 
-            summary.extend([
-                "✓" if same_course else "",
-                "✓" if extension else "",
-                "✓" if shortening else "",
-                same_distance_time
-            ])
-
-        output_rows.append(summary)
+        output_rows.append([
+            mark,
+            horse_name,
+            "",
+            "",
+            "✓" if same_course else "",
+            "✓" if extension else "",
+            "✓" if shortening else "",
+            same_distance_time,
+            ""
+        ])
 
     return headers, output_rows
 
 
 def format_comparison_table(worksheet, start_row, end_row, end_col):
+    """比較表の馬名・メモ欄を結合し、上部の出馬表の列幅は変更しない。"""
 
-    end_col_letter = rowcol_to_a1(1, end_col).replace("1", "")
-    header_range = f"A{start_row}:{end_col_letter}{start_row}"
-
+    # 見出し行を装飾
     run_with_retry(
         worksheet.format,
-        header_range,
+        f"A{start_row}:R{start_row}",
         {
             "backgroundColor": {"red": 0.20, "green": 0.30, "blue": 0.45},
             "textFormat": {"bold": True, "foregroundColor": {"red": 1, "green": 1, "blue": 1}},
@@ -989,7 +989,7 @@ def format_comparison_table(worksheet, start_row, end_row, end_col):
     if end_row > start_row:
         run_with_retry(
             worksheet.format,
-            f"A{start_row + 1}:{end_col_letter}{end_row}",
+            f"A{start_row + 1}:R{end_row}",
             {
                 "horizontalAlignment": "CENTER",
                 "verticalAlignment": "MIDDLE",
@@ -997,7 +997,66 @@ def format_comparison_table(worksheet, start_row, end_row, end_col):
             }
         )
 
-    requests_body = [
+    # 馬名は大きめ・太字、メモ欄は左寄せにする。
+    if end_row > start_row:
+        run_with_retry(
+            worksheet.format,
+            f"B{start_row + 1}:D{end_row}",
+            {
+                "textFormat": {"bold": True, "fontSize": 12},
+                "horizontalAlignment": "LEFT",
+                "verticalAlignment": "MIDDLE",
+                "wrapStrategy": "WRAP"
+            }
+        )
+        run_with_retry(
+            worksheet.format,
+            f"I{start_row + 1}:R{end_row}",
+            {
+                "horizontalAlignment": "LEFT",
+                "verticalAlignment": "MIDDLE",
+                "wrapStrategy": "WRAP"
+            }
+        )
+
+    # 比較表内だけセル結合。上の出馬表のセル・列幅には影響しない。
+    merge_requests = []
+    for row_num in range(start_row, end_row + 1):
+        # B:D を馬名欄として広く確保
+        merge_requests.append({
+            "mergeCells": {
+                "range": {
+                    "sheetId": worksheet.id,
+                    "startRowIndex": row_num - 1,
+                    "endRowIndex": row_num,
+                    "startColumnIndex": 1,
+                    "endColumnIndex": 4
+                },
+                "mergeType": "MERGE_ALL"
+            }
+        })
+        # I:R をメモ欄として確保
+        merge_requests.append({
+            "mergeCells": {
+                "range": {
+                    "sheetId": worksheet.id,
+                    "startRowIndex": row_num - 1,
+                    "endRowIndex": row_num,
+                    "startColumnIndex": 8,
+                    "endColumnIndex": 18
+                },
+                "mergeType": "MERGE_ALL"
+            }
+        })
+
+    if merge_requests:
+        run_with_retry(
+            worksheet.spreadsheet.batch_update,
+            {"requests": merge_requests}
+        )
+
+    # 比較表の見出し・各馬行の高さ
+    height_requests = [
         {
             "updateDimensionProperties": {
                 "range": {
@@ -1006,15 +1065,29 @@ def format_comparison_table(worksheet, start_row, end_row, end_col):
                     "startIndex": start_row - 1,
                     "endIndex": start_row
                 },
-                "properties": {"pixelSize": 55},
+                "properties": {"pixelSize": 48},
                 "fields": "pixelSize"
             }
         }
     ]
 
+    if end_row > start_row:
+        height_requests.append({
+            "updateDimensionProperties": {
+                "range": {
+                    "sheetId": worksheet.id,
+                    "dimension": "ROWS",
+                    "startIndex": start_row,
+                    "endIndex": end_row
+                },
+                "properties": {"pixelSize": 34},
+                "fields": "pixelSize"
+            }
+        })
+
     run_with_retry(
         worksheet.spreadsheet.batch_update,
-        {"requests": requests_body}
+        {"requests": height_requests}
     )
 
 
@@ -1151,6 +1224,7 @@ spreadsheet = run_with_retry(
 print("スプレッドシート作成成功")
 print("ファイル名:", file_name)
 print("URL:", spreadsheet.url)
+print("印の双方向連動を有効にするには、同梱の mark_sync.gs をApps Scriptに設定してください。")
 
 summary_ws = spreadsheet.sheet1
 
@@ -1393,6 +1467,17 @@ for index, race in enumerate(race_list, start=1):
             values=[comparison_headers] + comparison_rows,
             range_name=f"A{comparison_start_row}"
         )
+
+        # 比較表側の印にも、上部と同じ選択肢を設定
+        if comparison_end_row > comparison_start_row:
+            run_with_retry(
+                worksheet.add_validation,
+                f"A{comparison_start_row + 1}:A{comparison_end_row}",
+                ValidationConditionType.one_of_list,
+                MARKS,
+                strict=True,
+                showCustomUi=True
+            )
 
         format_comparison_table(
             worksheet,
