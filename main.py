@@ -1507,8 +1507,24 @@ for index, race in enumerate(race_list, start=1):
             "%Y%m%d"
         ).strftime("%Y年%m月%d日")
 
+        # 出走するレースのコース（芝・ダート・障害）と距離を表示
+        distance_value = race_info.get("distance_text", "")
+        distance_match = re.match(r"(芝|ダ|障)(\d{3,4})$", distance_value)
+        if distance_match:
+            surface_label = {
+                "芝": "芝",
+                "ダ": "ダート",
+                "障": "障害"
+            }[distance_match.group(1)]
+            course_distance_text = (
+                f"{surface_label}{distance_match.group(2)}m"
+            )
+        else:
+            course_distance_text = "コース情報不明"
+
         race_title = (
             f"{display_date}｜{course} {race_no}R｜{race_name}"
+            f"｜{course_distance_text}"
         )
 
         last_col_letter = rowcol_to_a1(
