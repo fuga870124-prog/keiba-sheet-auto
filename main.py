@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from bs4 import BeautifulSoup
 from gspread.utils import rowcol_to_a1, ValidationConditionType
 from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import AuthorizedSession
 
 
 # ==========================================
@@ -24,7 +25,8 @@ creds = Credentials.from_authorized_user_info(
     oauth_token_info,
     scopes=[
         "https://www.googleapis.com/auth/spreadsheets",
-        "https://www.googleapis.com/auth/drive"
+        "https://www.googleapis.com/auth/drive",
+        "https://www.googleapis.com/auth/script.projects"
     ]
 )
 
@@ -60,6 +62,136 @@ MARKS = ["◎", "〇", "△", "▲", "☆", "✓", "×"]
 REQUEST_INTERVAL = 8
 HISTORY_REQUEST_INTERVAL = 1.0
 MAX_RETRIES = 5
+
+
+# ==========================================
+# 印の双方向連動（Apps Script）自動設定
+# ==========================================
+
+MARK_SYNC_SCRIPT = r'''/**
+ * 上部の出馬表（C列の印）と下部の比較表（A列の印）を双方向に同期します。
+ * 同じ馬名（上部D列／比較表B列）をキーにして同期します。
+ * シンプルトリガー onEdit を使うため、手動でトリガーを設定する必要はありません。
+ */
+function onEdit(e) {
+  if (!e || !e.range) return;
+
+  const range = e.range;
+  const sheet = range.getSheet();
+  if (range.getNumRows() !== 1 || range.getNumColumns() !== 1) return;
+
+  const row = range.getRow();
+  const col = range.getColumn();
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 4) return;
+
+  // 比較表の見出し行を探す
+  const headerValues = sheet.getRange(1, 1, lastRow, 5).getDisplayValues();
+  let comparisonHeaderRow = 0;
+  for (let i = 0; i < headerValues.length; i++) {
+    if (
+      String(headerValues[i][0]).trim() === '印' &&
+      String(headerValues[i][1]).trim() === '馬名' &&
+      String(headerValues[i][4]).trim() === '前走コース一致'
+    ) {
+      comparisonHeaderRow = i + 1;
+      break;
+    }
+  }
+  if (!comparisonHeaderRow) return;
+
+  const comparisonStartRow = comparisonHeaderRow + 1;
+  const comparisonCount = Math.max(1, lastRow - comparisonHeaderRow);
+  const comparisonNames = sheet
+    .getRange(comparisonStartRow, 2, comparisonCount, 1)
+    .getDisplayValues()
+    .map(r => String(r[0]).trim());
+
+  // 上部の出馬表 C列 → 比較表 A列
+  if (col === 3 && row >= 3 && row < comparisonHeaderRow) {
+    const horseName = String(sheet.getRange(row, 4).getDisplayValue()).trim();
+    if (!horseName) return;
+    const targetIndex = comparisonNames.findIndex(name => name === horseName);
+    if (targetIndex >= 0) {
+      sheet.getRange(comparisonStartRow + targetIndex, 1).setValue(range.getDisplayValue());
+    }
+    return;
+  }
+
+  // 比較表 A列 → 上部の出馬表 C列
+  if (col === 1 && row >= comparisonStartRow) {
+    const targetIndex = row - comparisonStartRow;
+    const horseName = comparisonNames[targetIndex];
+    if (!horseName) return;
+
+    const topCount = Math.max(1, comparisonHeaderRow - 3);
+    const topNames = sheet
+      .getRange(3, 4, topCount, 1)
+      .getDisplayValues()
+      .map(r => String(r[0]).trim());
+    const topIndex = topNames.findIndex(name => name === horseName);
+    if (topIndex >= 0) {
+      sheet.getRange(3 + topIndex, 3).setValue(range.getDisplayValue());
+    }
+  }
+}
+'''
+
+
+def install_mark_sync_script(spreadsheet):
+    """新規スプレッドシートに双方向印連動用のApps Scriptを自動作成する。"""
+
+    api = AuthorizedSession(creds)
+
+    create_response = api.post(
+        "https://script.googleapis.com/v1/projects",
+        json={
+            "title": f"{spreadsheet.title} 印の双方向連動",
+            "parentId": spreadsheet.id
+        },
+        timeout=60
+    )
+
+    if not create_response.ok:
+        raise RuntimeError(
+            "Apps Scriptプロジェクトの作成に失敗しました。"
+            f" HTTP {create_response.status_code}: {create_response.text[:1200]}"
+        )
+
+    script_id = create_response.json().get("scriptId")
+    if not script_id:
+        raise RuntimeError("Apps Scriptの作成結果にscriptIdがありません。")
+
+    content_response = api.put(
+        f"https://script.googleapis.com/v1/projects/{script_id}/content",
+        json={
+            "files": [
+                {
+                    "name": "Code",
+                    "type": "SERVER_JS",
+                    "source": MARK_SYNC_SCRIPT
+                },
+                {
+                    "name": "appsscript",
+                    "type": "JSON",
+                    "source": json.dumps({
+                        "timeZone": "Asia/Tokyo",
+                        "exceptionLogging": "STACKDRIVER",
+                        "runtimeVersion": "V8"
+                    }, ensure_ascii=False)
+                }
+            ]
+        },
+        timeout=60
+    )
+
+    if not content_response.ok:
+        raise RuntimeError(
+            "Apps Scriptへの連動コード登録に失敗しました。"
+            f" HTTP {content_response.status_code}: {content_response.text[:1200]}"
+        )
+
+    return script_id
 
 
 # ==========================================
@@ -904,16 +1036,17 @@ def make_frame_formats(rows):
 # ==========================================
 
 def build_comparison_table(rows, race_course, race_info):
-    """比較表は前走のみを対象にする。"""
+    """過去4走のうち、今回と同距離で走った最速の上がり3Fを比較表に表示する。"""
 
-    # A：印、B:D：馬名、E：同コース、F：距離延長、
-    # G：距離短縮、H：同距離時の上がり3F、I:R：メモ欄
+    # A：印、B:D：馬名、E：前走コース一致、F/G：距離変化、
+    # H:I：過去4走の同距離での最速上がり3F、J:R：メモ欄
     headers = [
         "印", "馬名", "", "", "前走コース一致",
-        "距離延長", "距離短縮", "前走同距離上がり3F", "メモ"
-    ]
+        "距離延長", "距離短縮", "過去走同距離\n上がり3F", "", "メモ"
+    ] + [""] * 8
 
     output_rows = []
+    selected_times = []
     current_surface = race_info.get("surface", "")
     current_distance = race_info.get("distance")
 
@@ -921,40 +1054,55 @@ def build_comparison_table(rows, race_course, race_info):
         mark = row[2]
         horse_name = row[3]
 
-        # 過去走データの先頭5列が前走
-        base = 11
-        past_venue = str(row[base + 1]).strip()
-        past_distance_text = str(row[base + 2]).strip()
-        past_last3f = str(row[base + 4]).strip()
-
-        surface_match = re.match(r"(芝|ダ|障)", past_distance_text)
-        past_surface = surface_match.group(1) if surface_match else ""
-        distance_match = re.search(r"(\d{3,4})", past_distance_text)
-        past_distance = int(distance_match.group(1)) if distance_match else None
+        # 前走のみを使うコース一致・距離延長／短縮の判定
+        first_base = 11
+        past_venue = str(row[first_base + 1]).strip()
+        first_distance_text = str(row[first_base + 2]).strip()
+        first_surface_match = re.match(r"(芝|ダ|障)", first_distance_text)
+        first_surface = first_surface_match.group(1) if first_surface_match else ""
+        first_distance_match = re.search(r"(\d{3,4})", first_distance_text)
+        first_distance = int(first_distance_match.group(1)) if first_distance_match else None
 
         same_course = (
             bool(race_course)
             and past_venue == race_course
             and bool(current_surface)
-            and past_surface == current_surface
+            and first_surface == current_surface
         )
 
         extension = (
             current_distance is not None
-            and past_distance is not None
-            and current_distance > past_distance
+            and first_distance is not None
+            and current_distance > first_distance
         )
         shortening = (
             current_distance is not None
-            and past_distance is not None
-            and current_distance < past_distance
-        )
-        same_distance_time = (
-            past_last3f
-            if current_distance is not None and past_distance == current_distance
-            else ""
+            and first_distance is not None
+            and current_distance < first_distance
         )
 
+        # 過去4走から今回と同じ距離の上がり3Fを集め、最も速いタイムを選ぶ。
+        matching_times = []
+        if current_distance is not None:
+            for past_index in range(4):
+                base = 11 + past_index * 5
+                distance_text = str(row[base + 2]).strip()
+                distance_match = re.search(r"(\d{3,4})", distance_text)
+                past_distance = int(distance_match.group(1)) if distance_match else None
+                last3f_text = str(row[base + 4]).strip()
+
+                if past_distance != current_distance:
+                    continue
+
+                time_match = re.search(r"(\d{2}\.\d)", last3f_text)
+                if time_match:
+                    time_value = time_match.group(1)
+                    matching_times.append((float(time_value), time_value))
+
+        fastest_time = min(matching_times, key=lambda item: item[0])[1] if matching_times else ""
+        selected_times.append(fastest_time)
+
+        # 18列分。H:Iは上がり3F、J:Rはメモ欄として後で結合する。
         output_rows.append([
             mark,
             horse_name,
@@ -963,17 +1111,56 @@ def build_comparison_table(rows, race_course, race_info):
             "✓" if same_course else "",
             "✓" if extension else "",
             "✓" if shortening else "",
-            same_distance_time,
+            fastest_time,
+            "",
             ""
-        ])
+        ] + [""] * 8)
 
-    return headers, output_rows
+    return headers, output_rows, selected_times
+
+
+def make_comparison_last3f_formats(selected_times, comparison_start_row):
+    """同距離での最速上がり3Fを、今回の出走馬間で速い順に色付けする。"""
+
+    rank_colors = {
+        1: {"red": 1.0, "green": 0.93, "blue": 0.35},  # 黄色：最速
+        2: {"red": 0.48, "green": 0.72, "blue": 1.0},  # 青色：2位
+        3: {"red": 1.0, "green": 0.65, "blue": 0.30}   # 橙色：3位
+    }
+
+    valid_values = sorted({float(value) for value in selected_times if value})
+    ranks = {
+        value: 1 + sum(1 for other in valid_values if other < value)
+        for value in valid_values
+    }
+
+    formats = []
+    # 比較表のデータ行は、見出し行の次の行から始まる。
+    # H:Iは結合セルなので、左上のH列に色を付ける。
+    for row_index, time_text in enumerate(selected_times, start=comparison_start_row + 1):
+        if not time_text:
+            continue
+
+        rank = ranks.get(float(time_text))
+        if rank not in rank_colors:
+            continue
+
+        formats.append({
+            "range": f"H{row_index}",
+            "format": {
+                "backgroundColor": rank_colors[rank],
+                "textFormat": {"bold": True},
+                "horizontalAlignment": "CENTER",
+                "verticalAlignment": "MIDDLE"
+            }
+        })
+
+    return formats
 
 
 def format_comparison_table(worksheet, start_row, end_row, end_col):
-    """比較表の馬名・メモ欄を結合し、上部の出馬表の列幅は変更しない。"""
+    """比較表の馬名・上がり3F・メモ欄をセル結合して見やすくする。"""
 
-    # 見出し行を装飾
     run_with_retry(
         worksheet.format,
         f"A{start_row}:R{start_row}",
@@ -996,9 +1183,6 @@ def format_comparison_table(worksheet, start_row, end_row, end_col):
                 "wrapStrategy": "WRAP"
             }
         )
-
-    # 馬名は大きめ・太字、メモ欄は左寄せにする。
-    if end_row > start_row:
         run_with_retry(
             worksheet.format,
             f"B{start_row + 1}:D{end_row}",
@@ -1011,7 +1195,7 @@ def format_comparison_table(worksheet, start_row, end_row, end_col):
         )
         run_with_retry(
             worksheet.format,
-            f"I{start_row + 1}:R{end_row}",
+            f"J{start_row + 1}:R{end_row}",
             {
                 "horizontalAlignment": "LEFT",
                 "verticalAlignment": "MIDDLE",
@@ -1019,35 +1203,27 @@ def format_comparison_table(worksheet, start_row, end_row, end_col):
             }
         )
 
-    # 比較表内だけセル結合。上の出馬表のセル・列幅には影響しない。
     merge_requests = []
     for row_num in range(start_row, end_row + 1):
-        # B:D を馬名欄として広く確保
-        merge_requests.append({
-            "mergeCells": {
-                "range": {
-                    "sheetId": worksheet.id,
-                    "startRowIndex": row_num - 1,
-                    "endRowIndex": row_num,
-                    "startColumnIndex": 1,
-                    "endColumnIndex": 4
-                },
-                "mergeType": "MERGE_ALL"
-            }
-        })
-        # I:R をメモ欄として確保
-        merge_requests.append({
-            "mergeCells": {
-                "range": {
-                    "sheetId": worksheet.id,
-                    "startRowIndex": row_num - 1,
-                    "endRowIndex": row_num,
-                    "startColumnIndex": 8,
-                    "endColumnIndex": 18
-                },
-                "mergeType": "MERGE_ALL"
-            }
-        })
+        # B:D：馬名
+        merge_ranges = [
+            (1, 4),   # B:D
+            (7, 9),   # H:I：上がり3F見出し・タイム
+            (9, 18)   # J:R：メモ
+        ]
+        for start_col, end_col_index in merge_ranges:
+            merge_requests.append({
+                "mergeCells": {
+                    "range": {
+                        "sheetId": worksheet.id,
+                        "startRowIndex": row_num - 1,
+                        "endRowIndex": row_num,
+                        "startColumnIndex": start_col,
+                        "endColumnIndex": end_col_index
+                    },
+                    "mergeType": "MERGE_ALL"
+                }
+            })
 
     if merge_requests:
         run_with_retry(
@@ -1055,7 +1231,6 @@ def format_comparison_table(worksheet, start_row, end_row, end_col):
             {"requests": merge_requests}
         )
 
-    # 比較表の見出し・各馬行の高さ
     height_requests = [
         {
             "updateDimensionProperties": {
@@ -1065,7 +1240,7 @@ def format_comparison_table(worksheet, start_row, end_row, end_col):
                     "startIndex": start_row - 1,
                     "endIndex": start_row
                 },
-                "properties": {"pixelSize": 48},
+                "properties": {"pixelSize": 58},
                 "fields": "pixelSize"
             }
         }
@@ -1224,7 +1399,20 @@ spreadsheet = run_with_retry(
 print("スプレッドシート作成成功")
 print("ファイル名:", file_name)
 print("URL:", spreadsheet.url)
-print("印の双方向連動を有効にするには、同梱の mark_sync.gs をApps Scriptに設定してください。")
+
+mark_sync_status = "未設定"
+mark_sync_error = ""
+try:
+    mark_sync_script_id = install_mark_sync_script(spreadsheet)
+    mark_sync_status = "自動設定成功"
+    print("印の双方向連動：自動設定成功")
+    print("Apps Script ID:", mark_sync_script_id)
+except Exception as e:
+    mark_sync_status = "自動設定失敗"
+    mark_sync_error = str(e)
+    print("警告：印の双方向連動を自動設定できませんでした。")
+    print("原因:", mark_sync_error)
+    print("Apps Script APIの有効化とOAuth再認証が必要な場合があります。")
 
 summary_ws = spreadsheet.sheet1
 
@@ -1454,7 +1642,7 @@ for index, race in enumerate(race_list, start=1):
             )
 
         # シート下部にコース・距離比較表を追加
-        comparison_headers, comparison_rows = build_comparison_table(
+        comparison_headers, comparison_rows, comparison_last3f_times = build_comparison_table(
             rows,
             course,
             race_info
@@ -1486,12 +1674,23 @@ for index, race in enumerate(race_list, start=1):
             len(comparison_headers)
         )
 
+        # 同距離での最速上がり3Fを、出走馬間のタイム順位で色付け
+        comparison_last3f_formats = make_comparison_last3f_formats(
+            comparison_last3f_times,
+            comparison_start_row
+        )
+        if comparison_last3f_formats:
+            run_with_retry(
+                worksheet.batch_format,
+                comparison_last3f_formats
+            )
+
         # 上がり3Fの色分け凡例
         legend_row = comparison_end_row + 2
         run_with_retry(
             worksheet.update,
             values=[[
-                "上がり3F順位：黄色＝1位（最速）／青色＝2位／橙色＝3位"
+                "過去4走の同距離での最速上がり3F：黄色＝最速／青色＝2位／橙色＝3位（同タイムは同順位）"
             ]],
             range_name=f"A{legend_row}"
         )
@@ -1596,6 +1795,9 @@ print("出走馬数:", total_horses)
 print("ファイル名:", file_name)
 print("スプレッドシートURL:")
 print(spreadsheet.url)
+print("印の双方向連動:", mark_sync_status)
+if mark_sync_error:
+    print("連動設定エラー:", mark_sync_error)
 
 if failed_races:
 
